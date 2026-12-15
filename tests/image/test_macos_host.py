@@ -225,7 +225,7 @@ class BuildBoundariesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'user name or UID already present'):
                 list(seed.files({'user': 'alice', 'password': 'pw'}, originals))
 
-    def test_macos_host_builds_and_scans_only_the_project_image(self):
+    def test_macos_host_only_builds_project_and_requires_a_window_for_system_scans(self):
         import apfs_macos
         import build_volumes
 
@@ -235,7 +235,10 @@ class BuildBoundariesTest(unittest.TestCase):
         self.assertIn('the following arguments are required: disk, overlay_tar', helper('project').stderr)
         self.assertIn('the following arguments are required: disk, overlay_tar, mounts_file', helper('verify-project').stderr)
         self.assertIn('the following arguments are required: image, label', helper('scan').stderr)
-        # ... and nothing of the system disk, whose volumes a Linux host builds and scans.
+        # A standalone scan cannot select system volumes. Section scans cannot write them.
+        for label in ('OS', 'Preboot', 'Data'):
+            self.assertIn('required: offset, size, expected', helper('scan-system', 'disk.img', label).stderr)
+        self.assertIn("invalid choice: 'Project'", helper('scan-system', 'disk.img', 'Project').stderr)
         for command in ('system', 'data', 'cryptex', 'verify-system', 'verify-data', 'prefs'):
             with self.subTest(command=command):
                 result = helper(command)
@@ -343,8 +346,6 @@ class BuildBoundariesTest(unittest.TestCase):
             latest = current.resolve(strict=True)
             self.assertEqual([(latest / name).read_bytes() for name in (filename, 'BOOT.BIN')], [b'new'] * 2)
 
-    @unittest.skip('macOS hosts do not build or scan the single-container system disk yet: a Mac scans only with a root inventory made there, '
-                   'which only the earlier separate volumes had')
     def test_darwin_scan_rejects_root_changed_during_scan(self):
         import apfs_macos
         import trust_gate
@@ -362,25 +363,132 @@ class BuildBoundariesTest(unittest.TestCase):
                     target.write_bytes(b'MACHINV1' + bytes(20))
 
             with mock.patch.object(sys, 'platform', 'darwin'), \
-                 mock.patch.object(trust_gate, 'root_windows', return_value=[('OS', 0, 8)]), \
+                 mock.patch.object(apfs_macos, 'system_targets', return_value=[(root, 'OS', 0, 8, 'uuid')]), \
                  mock.patch.object(trust_gate, 'regions', return_value=(0, [])), \
                  mock.patch.object(apfs_macos, 'scan_images', side_effect=scan_mutating_root), \
                  self.assertRaisesRegex(ValueError, 'image changed while building its trust inventory'):
                 trust_gate.scan(root, seed, work, None)
             self.assertFalse((work / 'inventory.json').exists())
 
-    def test_darwin_refuses_to_scan_the_system_disk(self):
+    def _disk(self, work):
+        import build_volumes
+        import system_disk
+        disk = work / 'disk.img'
+        size = 64 << 30
+        with disk.open('xb') as stream:
+            stream.truncate(size)
+        offset, length = system_disk.geometry(size)[1]
+        ids = dict(build_volumes.UUID, System='00000000-0000-4000-8000-000000000001')
+        roles = {'Data': 64, 'Preboot': 16, 'System': 1, 'VM': 8}
+        volumes = [dict(role=role, uuid=ids[name]) for name, role in roles.items()]
+        layout = dict(offset=offset, size=length, volumes=volumes)
+        (work / 'disk.json').write_text(json.dumps(dict(main=layout)))
+        return disk, layout
+
+    def test_darwin_inventory_targets_and_readback(self):
         import trust_gate
+        import apfs_macos as ap
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sys, 'platform', 'darwin'):
+            work = Path(folder)
+            disk, layout = self._disk(work)
+            project = work / 'project.img'
+            project.write_bytes(b'packed')
+            seed = work / 'seed.img'
+            seed.write_bytes(b'seed')
+
+            def scan(targets, outputs, log):
+                self.assertEqual([t[1] for t in targets], ['OS', 'Preboot', 'Data', 'Project'])
+                self.assertEqual([t[-1] for t in targets[:3]], [layout['volumes'][i]['uuid'] for i in (2, 1, 0)])
+                self.assertTrue(all(t[0] == disk for t in targets[:3]))
+                self.assertNotEqual(targets[-1][0], disk)
+                for target, out in zip(targets, outputs, strict=True):
+                    path = f'/image/{target[1]}/shader'.encode()
+                    out.write_bytes(b'MACHINV1' + struct.pack('<5I', len(path), 0x1000013, 0, 13, 0) + path + bytes(20))
+
+            with mock.patch.object(ap, 'scan_images', side_effect=scan), \
+                 mock.patch.object(trust_gate, 'regions', return_value=(0, [])), \
+                 mock.patch.object(trust_gate, 'stable_digest', return_value=(trust_gate.input_stamp(disk.stat()), 'digest')):
+                inventory = trust_gate.scan(disk, seed, work, None, project_image=project)
+            self.assertEqual([r['path'].split('/')[2] for r in inventory['records']], ['OS', 'Preboot', 'Data', 'Project'])
+            root = json.loads((work / 'root-inventory.json').read_text())
+            self.assertEqual(root['records'], inventory['records'][:3])
+            self.assertFalse(list(work.glob('.scan-*')))
+
+    def test_darwin_refuses_invalid_window_or_roles(self):
+        import apfs_macos as ap
         with tempfile.TemporaryDirectory() as folder:
             work = Path(folder)
-            root, seed = work / 'disk.img', work / 'seed.img'
-            root.write_bytes(b'disk')
+            disk, layout = self._disk(work)
+            for bad in (dict(offset=-512), dict(size=layout['size'] + 512),
+                        dict(volumes=layout['volumes'][:-1]), dict(volumes=layout['volumes'] * 2)):
+                (work / 'disk.json').write_text(json.dumps(dict(main=layout | bad)))
+                with self.assertRaises(ValueError):
+                    ap.system_targets(disk)
+
+    def test_darwin_selects_attached_volume_and_detaches_on_error(self):
+        import apfs_macos as ap
+        with tempfile.TemporaryDirectory() as folder:
+            disk, layout = self._disk(Path(folder))
+            _, label, offset, size, expected = ap.system_targets(disk)[0]
+            entries = [{'dev-entry': '/dev/disk6'},
+                       {'dev-entry': '/dev/disk7s2', 'content-hint': ap.APFS_VOLUME_HINT},
+                       {'dev-entry': '/dev/disk7s1', 'content-hint': ap.APFS_VOLUME_HINT},
+                       {'dev-entry': '/dev/disk7', 'content-hint': ap.APFS_CONTAINER_HINT}]
+            vol = dict(DeviceIdentifier='disk7s1', Roles=['System'], APFSVolumeUUID=expected)
+            for bad in (None, dict(Roles=['Data']), dict(APFSVolumeUUID=layout['volumes'][0]['uuid']),
+                        dict(DeviceIdentifier='disk9s1'), 'duplicate'):
+                volumes = [vol, vol] if bad == 'duplicate' else [vol | (bad or {})]
+                info = dict(ContainerReference='disk7', PhysicalStores=[dict(DeviceIdentifier='disk6')], Volumes=volumes)
+                results = [plistlib.dumps({'system-entities': entries}), plistlib.dumps(dict(Containers=[info]))]
+                with mock.patch.object(subprocess, 'check_output', side_effect=results) as attach, \
+                     mock.patch.object(ap, '_run') as run:
+                    with self.assertRaises(ValueError if bad else InterruptedError):
+                        with ap.attach_raw(disk, selection=(label, offset, size, expected)) as (_, _, device):
+                            self.assertEqual(device, '/dev/disk7s1')
+                            raise InterruptedError
+                    command = attach.call_args_list[0].args[0]
+                    self.assertIn('-readonly', command)
+                    self.assertEqual(command[command.index('-section') + 1], f'{offset // 512},{size // 512}')
+                    run.assert_called_once_with(['hdiutil', 'detach', '/dev/disk6'])
+
+    def test_darwin_corrupt_inventory_is_not_published(self):
+        import apfs_macos as ap
+        import trust_gate
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sys, 'platform', 'darwin'):
+            work = Path(folder)
+            disk, _ = self._disk(work)
+            seed = work / 'seed.img'
             seed.write_bytes(b'seed')
-            with mock.patch.object(sys, 'platform', 'darwin'), \
-                 self.assertRaisesRegex(ValueError, 'macOS hosts do not support the single-container system disk yet'):
-                trust_gate.scan(root, seed, work, None)
-            self.assertFalse((work / 'inventory.json').exists())
-            self.assertFalse((work / 'root-inventory.json').exists())
+
+            def corrupt(targets, outputs, log):
+                for path in outputs:
+                    path.write_bytes(b'MACHINV1' + bytes(20))
+                outputs[-1].write_bytes(b'MACHINV1' + bytes(19))
+
+            with mock.patch.object(ap, 'scan_images', side_effect=corrupt), \
+                 mock.patch.object(trust_gate, 'stable_digest', return_value=(trust_gate.input_stamp(disk.stat()), 'digest')), \
+                 self.assertRaisesRegex(ValueError, 'truncated inventory'):
+                trust_gate.scan(disk, seed, work, None)
+            for name in ('inventory.json', 'root-inventory.json'):
+                self.assertFalse((work / name).exists())
+            self.assertFalse(list(work.glob('.scan-*')))
+
+    def test_darwin_supplied_root_still_requires_binding(self):
+        import apfs_macos as ap
+        import trust_gate
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(sys, 'platform', 'darwin'):
+            work = Path(folder)
+            disk, seed, cached = work / 'disk.img', work / 'seed.img', work / 'cached.json'
+            disk.write_bytes(b'original')
+            seed.write_bytes(b'seed')
+            cached.write_text(json.dumps(dict(**trust_gate.root_binding(disk), records=[])))
+            with mock.patch.object(ap, 'scan_images') as scan:
+                trust_gate.scan(disk, seed, work, None, root_inventory=cached)
+                self.assertEqual(scan.call_args.args[0], [])
+                disk.write_bytes(b'modified')
+                with self.assertRaisesRegex(ValueError, 'Root image changed'):
+                    trust_gate.scan(disk, seed, work, None, root_inventory=cached)
+                scan.assert_called_once()
 
     def test_failed_boot_rename_restores_published_payload(self):
         publish = runpy.run_path(str(REPO / 'tools/build'))['publish_boot']
