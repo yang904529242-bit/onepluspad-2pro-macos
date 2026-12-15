@@ -1,0 +1,433 @@
+Experimental source snapshot for review only, not a release or a pull request.
+Base: yzddmr6/onepluspad-2pro-macos v0.10.2 (2e1206b2e101802e85bbc3bed022e8c710e6ea5b)
+SPDX-License-Identifier: BSD-2-Clause-Patent AND GPL-2.0-or-later
+Per-file licensing follows the original tree; image/native_disk.py: BSD-2-Clause-Patent.
+image/apfs-tools/scripts/apfs-add-volumes.py: GPL-2.0-or-later, Droid-VM/macOS-DroidVM contributors;
+see image/apfs-tools/scripts/apfs-add-volumes.py.license, LICENSE and LICENSES in the base tree.
+See MAC-HOST-EXPERIMENT.md for the companion helper and known limitations.
+
+diff --git a/image/apfs-tools/scripts/apfs-add-volumes.py b/image/apfs-tools/scripts/apfs-add-volumes.py
+index ca94756b1168c8dafa36886ddf22fa57121e6764..da6208c7293d8d381dde6aafee7872faf87754ca 100644
+--- a/image/apfs-tools/scripts/apfs-add-volumes.py
++++ b/image/apfs-tools/scripts/apfs-add-volumes.py
+@@ -206,7 +206,7 @@ def empty_volume(name, sensitive, volume_uuid):
+         with open(path, 'wb') as handle:
+             handle.truncate(64 << 20)
+         # mkapfs gives the root directory its own euid and egid: run as root of a user namespace, so it is root:wheel as on a Mac
+-        subprocess.run(['unshare', '-r', str(MKAPFS), *(['-s'] if sensitive else []), '-L', name, '-u', volume_uuid, str(path)], check=True,
++        subprocess.run([str(MKAPFS), *(['-s'] if sensitive else []), '-L', name, '-u', volume_uuid, str(path)], check=True,
+                        stdout=subprocess.DEVNULL)
+         source = Container(Image(path))
+         (_, _, apsb_block, apsb), = source.volumes()
+diff --git a/image/build_volumes.py b/image/build_volumes.py
+index bb028d875f8221dad56a0a088d4449b356416a00..0d24834319a73682155027917e960dd8bb13bdc3 100644
+--- a/image/build_volumes.py
++++ b/image/build_volumes.py
+@@ -1,3 +1,4 @@
++import os
+ # SPDX-License-Identifier: BSD-2-Clause-Patent
+ """Build the system disk or the packed project image from the pinned raw IPSW members.
+ 
+@@ -241,14 +242,18 @@ def main():
+     if args.recipe:
+         recipe['base'] = args.recipe.parent
+     macos = sys.platform == 'darwin'
+-    if macos and args.volume == 'Disk':
+-        raise SystemExit('macOS hosts do not support the single-container system disk yet; build the desktop on Linux')
++    if macos and args.volume == 'Disk' and os.environ.get('ERHAI_MAC_LAB')!='1':
++        raise SystemExit('explicit opt-in required for Mac backend')
+     tools = None if macos else Tools(work, args.release, args.kernel)
+     with tempfile.TemporaryDirectory(dir=work) as tmpdir:
+         tmp = Path(tmpdir)
+         if args.volume == 'Disk':
+             disk = tmp / 'disk.img'
+-            layout = system(tools, disk, args.size_mib << 20, image, recipe, args.cryptex_in_system)
++            if macos:
++                import native_disk
++                layout = native_disk.build(disk, args.size_mib << 20, image, recipe, args.cryptex_in_system)
++            else:
++                layout = system(tools, disk, args.size_mib << 20, image, recipe, args.cryptex_in_system)
+             (tmp / 'disk.json').write_text(json.dumps(layout, indent=2) + '\n')
+             system_disk.empty_seed(tmp / 'scratch-disk.img', args.size_mib << 20)
+             for name in ('disk.img', 'scratch-disk.img', 'disk.json'):
+diff --git a/image/native_disk.py b/image/native_disk.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2475b952b98b62ec507801914058186760c7a8d9
+--- /dev/null
++++ b/image/native_disk.py
+@@ -0,0 +1,255 @@
++"""Mac-only development backend for offline, temporary image files. No tablet I/O."""
++import base64, fnmatch, json, os, plistlib, shutil, stat, subprocess, sys, tempfile
++from contextlib import contextmanager
++from pathlib import Path, PurePosixPath
++HERE=Path(__file__).resolve().parent
++sys.path.insert(0,str(HERE))
++import apfs_macos as ap
++import system_disk
++import build_volumes as bv
++import seed_settings as seed
++from apfs_macos import _run, _mount_workspace, mount_apfs_image, _extract_overlay
++ARCHIVE=dict(ap.ARCHIVE,flags_mask=0x00188081)
++MK=HERE.parent.parent/'mkapfs'
++ROLES={'OS':1,'Data':64,'Preboot':16}
++
++def regular(p,writing=False):
++    st=p.lstat()
++    if not stat.S_ISREG(st.st_mode) or (writing and (st.st_nlink!=1 or p.name!='disk.img')):
++        raise RuntimeError(f'unsafe image path: {p}')
++
++@contextmanager
++def container(disk,idx=1,rw=False):
++    regular(disk,rw)
++    offset,size=system_disk.geometry(disk.stat().st_size)[idx]
++    cmd=['hdiutil','attach','-nomount','-noverify','-plist','-imagekey','diskimage-class=CRawDiskImage',
++         '-section',f'{offset//512},{size//512}']
++    if not rw:cmd.append('-readonly')
++    entries=plistlib.loads(subprocess.check_output([*cmd,disk]))['system-entities']
++    raw=entries[0]['dev-entry']
++    try:
++        cont,=[e['dev-entry'] for e in entries if e.get('content-hint')==ap.APFS_CONTAINER_HINT]
++        info=plistlib.loads(subprocess.check_output(['diskutil','apfs','list','-plist',cont]))['Containers'][0]
++        devices={e['dev-entry'] for e in entries if 'dev-entry' in e}
++        vols={}
++        for v in info['Volumes']:
++            dev='/dev/'+v['DeviceIdentifier']
++            if dev not in devices: raise RuntimeError('volume not from attached image')
++            role,=v['Roles']
++            if role in vols:raise RuntimeError('duplicate role')
++            if role in bv.UUID and bv.UUID[role].upper()!=v['APFSVolumeUUID'].upper():raise RuntimeError('unexpected UUID: '+role)
++            vols[role]=dev
++        if idx and set(vols)!={'System','Data','Preboot','VM'}:raise RuntimeError(str(vols))
++        yield cont,vols
++    finally:
++        _run(['hdiutil','detach',raw])
++
++@contextmanager
++def mounted(dev,m,rw=False):
++    m.mkdir()
++    opts='nobrowse,owners,noatime' if rw else 'nobrowse,owners,rdonly'
++    with ap._cleanup(m.rmdir):
++        _run(['mount_apfs','-o',opts,dev,m])
++        with ap._cleanup(_run,['umount',m]):
++            if rw:
++                with ap._cleanup(ap._cleanup_daemon_clutter,m):yield m
++            else:yield m
++
++def native_check(disk):
++    for i in [0,1]:
++        with container(disk,i) as (cont,_): _run(['fsck_apfs','-n','-l',cont])
++
++def verify_layout(layout):
++    for group,roles in [('isc',[256,320]),('main',[1,64,16,8])]:
++        if [v['role'] for v in layout[group]['volumes']]!=roles:raise RuntimeError('APFS role mismatch')
++        for v in layout[group]['volumes']:
++            if v['role']!=1 and v['uuid']!=bv.UUID[v['name']].upper():raise RuntimeError('volume UUID mismatch')
++    for v in layout['main']['volumes'][:2]:
++        if v['group']!=bv.UUID['Data'] or not (v['features'] & 0x10):raise RuntimeError('APFS volume group mismatch')
++
++def cmd(*args):
++    return ['sudo',sys.executable,'-I',str(Path(__file__).resolve()),*map(str,args)]
++def _copy_members(source, rel, excludes, recursive):
++    """Select the same members for bsdtar and for native flag restoration."""
++    if any(fnmatch.fnmatchcase(rel.as_posix(), pattern) for pattern in excludes):
++        return
++    info = (source / rel).lstat()
++    yield rel, info.st_flags & ARCHIVE['flags_mask']
++    if recursive and stat.S_ISDIR(info.st_mode):
++        for child in (source / rel).iterdir():
++            yield from _copy_members(source, rel / child.name, excludes, recursive)
++
++
++def _restore_flags(path, required):
++    mask = ARCHIVE['flags_mask']
++    actual = path.lstat().st_flags
++    if actual & mask == required:
++        return
++    try:
++        os.chflags(path, (actual & ~mask) | required, follow_symlinks=False)
++    except OSError as exc:
++        raise RuntimeError(f'{path}: cannot set required APFS flags {required:#x}: {exc}') from exc
++    actual = path.lstat().st_flags & mask
++    if actual != required:
++        raise RuntimeError(f'{path}: APFS flags {actual:#x}, expected {required:#x}')
++
++
++def _copy_tar(src_root, dst_root, target, *, excludes=(), rename_to=None, recursive=True):
++    """Copy file contents and metadata, then apply and verify the APFS archive mask."""
++    dst_root.mkdir(parents=True, exist_ok=True)
++    members = list(_copy_members(src_root, Path(target), excludes, recursive))
++    src_cmd = ['tar', '-C', src_root, *ARCHIVE['metadata'], '--no-recursion']
++    if rename_to:
++        # Only the stock mount executable is renamed, before its protection bits are restored.
++        src_cmd += ['-s', f',^{target}$,{rename_to},']
++    dst_cmd = ['tar', '-C', dst_root, *ARCHIVE['metadata'], '-xf', '-']
++    with tempfile.TemporaryFile() as names:
++        for rel, _ in members:
++            names.write(os.fsencode(rel) + b'\0')
++        names.seek(0)
++        with subprocess.Popen([*src_cmd, '-cf', '-', '--null', '-T', '-'], stdin=names,
++                              stdout=subprocess.PIPE) as archive:
++            try:
++                _run(dst_cmd, stdin=archive.stdout)
++            finally:
++                archive.stdout.close()
++            if archive.wait():
++                raise RuntimeError(f'tar copy failed: {src_root} -> {dst_root}')
++    # Apply children before parents, including the directory entry of a non-recursive copy.
++    for rel, flags in reversed(members):
++        _restore_flags(dst_root / (rename_to or rel), flags)
++
++
++def _read_original_settings(os_image):
++    """Read stock macOS template preference files from the pinned OS image (must run as root for 0700 dslocal)."""
++    sys.path.insert(0, str(HERE))
++    import seed_settings as seed
++    sources = (seed.STAFF, seed.ADMIN, seed.LOGIN, seed.DISABLED, seed.SETUP)
++    result = {}
++    with _mount_workspace(prefix='erhai-prefs-') as tmp:
++        with mount_apfs_image(os_image, Path(tmp) / 'os', readonly=True) as mnt:
++            template = mnt / 'System/Library/Templates/Data'
++            for rel in sources:
++                p = template / rel
++                if p.is_file():
++                    result[rel] = p.read_bytes()
++            for account in (template / seed.USERS).rglob('*.plist'):
++                if account.is_file() and not account.is_symlink():
++                    result[str(account.relative_to(template))] = account.read_bytes()
++            tpl_dir = template / seed.TEMPLATE
++            if tpl_dir.is_dir():
++                for child in sorted(tpl_dir.iterdir()):
++                    global_plist = child / seed.GLOBAL
++                    if global_plist.is_file():
++                        result[str(global_plist.relative_to(template))] = global_plist.read_bytes()
++    missing = [rel for rel in (seed.ADMIN, seed.STAFF) if rel not in result]
++    if missing:
++        raise RuntimeError(f'{os_image}: missing required template group plists: {", ".join(missing)}')
++    return result
++
++
++def within(base,name):
++    p=PurePosixPath(name)
++    if not p.parts or p.is_absolute() or '..' in p.parts:raise ValueError('unsafe relative path')
++    dest=base/p
++    if not dest.resolve().is_relative_to(base.resolve()):raise ValueError('link outside image: '+name)
++    return dest
++
++def fill_data(m,system,overlay,user,templates):
++    template=system/'System/Library/Templates/Data'
++    if not (template/'private/var').is_dir():raise RuntimeError('missing Apple data template')
++    _copy_tar(template,m,'.')
++    for line in (system/'usr/share/firmlinks').read_text().splitlines():
++        if not line or line.startswith('#'):continue
++        source,target=line.split('\t',1)
++        if (system/source.lstrip('/')).exists():
++            within(m,target).mkdir(parents=True,exist_ok=True)
++    for name in ['tmp','log','run','vm','folders','db/dslocal/nodes/Default']:
++        within(m,'private/var/'+name).mkdir(parents=True,exist_ok=True)
++    for name in ['private/var/tmp','private/tmp','Volumes']:
++        p=within(m,name);p.mkdir(parents=True,exist_ok=True);p.chmod(0o1777)
++    if user:
++        if Path(user).name!=user or user in ('.','..'):raise ValueError('bad user')
++        home=within(m,'Users/'+user)
++        (home/'Library/Preferences').mkdir(parents=True,exist_ok=True)
++        base=template/'Library/User Template'
++        localized=next((part for part in templates if within(base,part).is_dir()),'English.lproj')
++        for part in ['Non_localized',localized]:
++            src=within(base,part)
++            if src.is_dir():_copy_tar(src,home,'.')
++    _extract_overlay(overlay,m)
++    if user:
++        home=within(m,'Users/'+user)
++        _run(['chown','-R','-P','501:20',home])
++        home.chmod(0o750)
++
++def stage(disk,overlay,sysimg,appimg,user,templates):
++    os.umask(0o022)
++    for p in [overlay,sysimg,appimg]:regular(p)
++    with _mount_workspace('erhai-native-') as t, container(disk,rw=True) as (_,v):
++        with mounted(v['Preboot'],t/'preboot',True) as m:
++            for name,path in [('App',appimg),('OS',sysimg)]:
++                dst=m/'Cryptexes'/name
++                dst.mkdir(parents=True)
++                excludes=['System/Library/dyld/dyld_shared_cache_x86_64*','System/Library/dyld/aot_shared_cache*'] if name=='OS' else []
++                with mount_apfs_image(path,t/'source') as src:_copy_tar(src,dst,'.',excludes=excludes)
++        with mounted(v['System'],t/'system') as system, mounted(v['Data'],t/'data',True) as m:
++            fill_data(m,system,overlay,user,templates)
++    with _mount_workspace('erhai-check-') as t, container(disk) as (_,v):
++        with mounted(v['Preboot'],t/'preboot') as p:
++            if not list((p/'Cryptexes/OS/System/Library/dyld').glob('dyld_shared_cache_arm64*')) or not any((p/'Cryptexes/App').iterdir()):
++                raise RuntimeError('missing cryptex contents')
++        with mounted(v['Data'],t/'data') as m:
++            ap._verify_overlay(overlay,m)
++            for rel in ['Users','private','usr','System','Library']:
++                st=(m/rel).stat()
++                if st.st_uid!=0 or not (st.st_mode & 1):raise RuntimeError('bad directory access: '+rel)
++            if user:
++                st=(m/'Users'/user).stat()
++                if (st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode))!=(501,20,0o750):raise RuntimeError('invalid home permissions')
++
++def build(disk,size,image,recipe,in_system):
++    if in_system:raise RuntimeError('only standard Preboot cryptex layout is supported')
++    os.umask(0o022)
++    if os.geteuid()==0:raise RuntimeError('start as a regular user')
++    osimg=image('OS').resolve()
++    verify_layout(system_disk.assemble(osimg,disk,size,bv.UUID,MK))
++    overlay=disk.parent/'overlay.tar'
++    settings=recipe.get('settings',{})
++    raw=json.loads(subprocess.check_output(cmd('prefs',osimg)))
++    bv.overlay(overlay,'Data',recipe,settings,{k:base64.b64decode(v) for k,v in raw.items()})
++    subprocess.run(cmd('stage',disk,overlay,image('Cryptex1,SystemOS').resolve(),image('Cryptex1,AppOS').resolve(),
++                       settings.get('user',''),json.dumps(seed.user_templates(settings))),check=True)
++    native_check(disk)
++    layout=system_disk.volumes(disk,MK)
++    verify_layout(layout)
++    return layout
++
++def scan(disk,label):
++    if label not in ROLES: raise ValueError(label)
++    with _mount_workspace('erhai-scan-') as t,container(disk) as (_,v):
++        scanner=t/'macho-inventory'
++        with ap._cleanup(scanner.unlink,True):
++            _run(['/usr/bin/cc','-O2',HERE/'macho_inventory.c','-o',scanner],cwd=t,env={'PATH':'/usr/bin:/bin','TMPDIR':str(t)})
++            (t/'image').mkdir()
++            with ap._cleanup((t/'image').rmdir),mounted(v['System' if label=='OS' else label],t/'image'/label):
++                _run([scanner,'./image/'+label],cwd=t,stdout=sys.stdout)
++
++def scan_images(disk,volumes,outputs,log):
++    if [v[0] for v in volumes]!=['OS','Preboot','Data']:raise RuntimeError('missing inventory volume')
++    with tempfile.TemporaryDirectory() as t,Path(log).open('wb') as err:
++        raw=Path(t)/'inventory'
++        for (label,_,_),out in zip(volumes,outputs,strict=True):
++            with raw.open('wb') as f:subprocess.run(cmd('scan',disk,label),stdout=f,stderr=err,check=True)
++            ap._rewrite_inventory_prefix(raw,out,'.')
++if __name__=='__main__':
++    os.environ['PATH']='/usr/bin:/bin:/usr/sbin:/sbin'
++    os.umask(0o022)
++    sub=sys.argv[1]
++    if sub=='prefs':
++        data=_read_original_settings(Path(sys.argv[2]))
++        print(json.dumps({k:base64.b64encode(v).decode() for k,v in data.items()}))
++    elif sub=='stage':
++        stage(*map(Path,sys.argv[2:6]),sys.argv[6],json.loads(sys.argv[7]))
++    elif sub=='scan':scan(Path(sys.argv[2]),sys.argv[3])
++    else:raise ValueError(sub)
+diff --git a/image/root_inputs.py b/image/root_inputs.py
+index 68efdb250aead89ee90c1ce7b321b506bb246b9e..92916e5b0bff2f9cca8509c85e55f4c4c51a1d2b 100644
+--- a/image/root_inputs.py
++++ b/image/root_inputs.py
+@@ -24,7 +24,7 @@ def identity(cryptex_in_system):
+     if len(apple) != 3:
+         raise ValueError(f'pins/apple.lock.toml lacks a system image of {build}')
+     tools = tomllib.loads((REPO / 'pins/image-tools.lock.toml').read_text())
+-    files = ['image/system_disk.py', 'image/system-cryptex.sh', 'image/apfs-tools/scripts/apfs-add-volumes.py',
++    files = ['image/native_disk.py', 'image/system_disk.py', 'image/system-cryptex.sh', 'image/apfs-tools/scripts/apfs-add-volumes.py',
+              'image/apfs-tools/scripts/grow-data-store.py']
+     files += ['image/' + patch for patch in tools['apfsprogs'].get('patches', [])]
+     # Of build_volumes.py only what the system volumes take (the volume UUIDs and the archive options): the rest of that file
+diff --git a/image/system_disk.py b/image/system_disk.py
+index 57f9a0603e7e780328b5ac5ce5a5ff808f47bc29..6f1f73ad481e4bbba9451c2346db796398df77bf 100644
+--- a/image/system_disk.py
++++ b/image/system_disk.py
+@@ -93,7 +93,13 @@ def copy_into(source, disk, offset):
+         for start, end in data_ranges(src, size):
+             done = start
+             while done < end:
+-                done += os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
++                data = os.pread(src.fileno(), min(8 << 20, end - done), done)
++                if not data:
++                    raise OSError('unexpected EOF in sparse source')
++                n = os.pwrite(dst.fileno(), data, offset + done)
++                if n <= 0:
++                    raise OSError('short sparse write')
++                done += n
+ 
+ 
+ def volume_tools(mkapfs):
+@@ -109,7 +115,7 @@ def isc_container(tools, mkapfs, path, uuids):
+     """The iBoot system container: an xART and a Hardware volume. mkapfs makes the first volume; its role is set in place."""
+     with open(path, 'xb') as handle:
+         handle.truncate(ISC_BYTES)
+-    tools.subprocess.run(['unshare', '-r', str(mkapfs), '-L', 'xART', '-u', uuids['xART'], str(path)], check=True,
++    tools.subprocess.run([str(mkapfs), '-L', 'xART', '-u', uuids['xART'], str(path)], check=True,
+                          stdout=tools.subprocess.DEVNULL)
+     image = tools.Image(path)
+     (_, _, block, apsb), = tools.Container(image).volumes()
+diff --git a/image/trust_gate.py b/image/trust_gate.py
+index 492c6828d4bf59642927ea5d93dbb9d0c5503ca8..c8676733ef24a36fa17f4f4b13f4026a02f5a2ba 100644
+--- a/image/trust_gate.py
++++ b/image/trust_gate.py
+@@ -164,15 +164,14 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
+     packed = [('Project', project_image)] if project_image else []
+     root = None
+     if sys.platform == 'darwin':
+-        if not root_inventory:
+-            raise ValueError('macOS hosts do not support the single-container system disk yet; scan it on Linux')
+         root_stamp, root_hash = stable_digest(root_image)
+         binding = dict(root_stat=list(root_stamp[:4]), root_platform='darwin', root_sha256=root_hash)
+         stamps = {root_image: root_stamp}
+         packed_hashes = {}
+-        root = json.loads(Path(root_inventory).read_text())
+-        if not root_matches(root, root_image, binding=binding):
+-            raise ValueError('Root image changed since the supplied inventory')
++        if root_inventory:
++            root = json.loads(Path(root_inventory).read_text())
++            if not root_matches(root, root_image, binding=binding):
++                raise ValueError('Root image changed since the supplied inventory')
+     unpacked = []
+     for name, source in packed:
+         target = scratch / f'scan-{name.lower()}.img'
+@@ -194,7 +193,11 @@ def _scan(root_image, data_seed, work, scanner, root_inventory, project_image, s
+     if sys.platform == 'darwin':
+         import apfs_macos
+         try:
+-            apfs_macos.scan_images([(p, name) for p, (name, _) in zip(unpacked, packed)], outputs, work / 'inventory.log')
++            if volumes:
++                import native_disk
++                native_disk.scan_images(root_image, volumes, outputs[:len(volumes)], work / 'disk-inventory.log')
++            if packed:
++                apfs_macos.scan_images([(p, name) for p, (name, _) in zip(unpacked, packed)], outputs[len(volumes):], work / 'inventory.log')
+         finally:
+             for target in unpacked:
+                 target.unlink(missing_ok=True)
+diff --git a/tools/build b/tools/build
+index 2089acd8eddd3c92be025d92f4876973a328186d..cbb6d087dc8c199e97f59e2f87bc344bf724dd50 100755
+--- a/tools/build
++++ b/tools/build
+@@ -1764,7 +1764,10 @@ def main():
+     parser.add_argument('--dry-run', action='store_true', help='bundle: print the steps without running them')
+     args = parser.parse_args()
+     if sys.platform == 'darwin' and args.target in ('volumes', 'desktop', 'bundle'):
+-        parser.error('macOS hosts do not support the single-container system disk yet; build volumes, desktop and bundle on Linux')
++        if os.environ.get('ERHAI_MAC_LAB') != '1' or not (REPO.parent / 'mkapfs').is_file():
++            parser.error('experimental Mac host disabled or missing local mkapfs')
++        if args.cryptex_in_system:
++            parser.error('Mac lab supports standard Preboot placement only')
+     if args.persistent_data and (args.target not in ('boot', 'desktop', 'collection', 'wifi', 'rotate') or
+                                  (args.target == 'boot' and not args.data_seed)):
+         parser.error('--persistent-data requires desktop, collection, wifi, or boot with a matching seed and trust cache')
+diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
+index e109756e7417599b97127395c46eb2b523c52d0b..439c1ca6043edbe4aa5ba17949b7ae22f651d92e 100644
+--- a/tools/build-support/desktop.py
++++ b/tools/build-support/desktop.py
+@@ -230,7 +230,7 @@ def _inventory_tools_key():
+     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+     files = ['image/macho_inventory.c', 'image/trust_gate.py', 'image/apfs_vm.py']
+     if sys.platform == 'darwin':
+-        files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
++        files.extend(('image/apfs_macos.py', 'image/system-macos.toml', 'image/native_disk.py'))
+     files += ['image/' + p for p in tools['linux-apfs-rw'].get('patches', [])]
+     for rel in files:
+         state.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
+diff --git a/tools/build-support/volumes.py b/tools/build-support/volumes.py
+index ededb955d2dcb121e47fe6699aad5da600702b7d..ebafbc9cf0bd9fa69213f8f3ae14b4971f8e2b9b 100644
+--- a/tools/build-support/volumes.py
++++ b/tools/build-support/volumes.py
+@@ -30,7 +30,7 @@ def _image_tools_digest(tools):
+     state.update(json.dumps(meta, sort_keys=True).encode())
+     files = ['image/apfs_vm.py', 'image/packed_ramdisk.py']
+     if sys.platform == 'darwin':
+-        files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
++        files.extend(('image/apfs_macos.py', 'image/system-macos.toml', 'image/native_disk.py'))
+     files += ['image/' + p for name in ('apfsprogs', 'linux-apfs-rw') for p in tools[name].get('patches', [])]
+     for rel in files:
+         state.update(rel.encode() + b'\0' + (REPO / rel).read_bytes() + b'\0')
