@@ -36,6 +36,25 @@ def _run(command, **options):
     return subprocess.run([str(c) for c in command], check=True, **options)
 
 
+@contextmanager
+def mkapfs():
+    """Build the locked formatter for ordinary scratch files, without mounting or sudo."""
+    from apfs_vm import Tools
+
+    with tempfile.TemporaryDirectory(prefix='erhai-mkapfs-') as tmp:
+        tools = Tools(tmp)
+        tree = tools.source('apfsprogs')
+        _run(['patch', '-s', '-p1', '-d', tree, '-i', HERE / 'patches/apfsprogs-darwin.patch'])
+        # Use the lock for version.h: the pinned archive lacks the Git metadata used by mkapfs/Makefile.
+        version = tools.lock['apfsprogs']['commit'][:8]
+        (tree / 'mkapfs/version.h').write_text(f'#define GIT_COMMIT "{version}"\n')
+        binary = tree / 'mkapfs/mkapfs'
+        _run(['clang', '-O2', '-Wall', '-fno-strict-aliasing', '-Iinclude',
+              *sorted((tree / 'mkapfs').glob('*.c')), 'lib/checksum.c', 'lib/parameters.c',
+              '-o', binary], cwd=tree)
+        yield binary
+
+
 def fletcher64(block):
     """Compute the 8-byte little-endian APFS Fletcher-64 checksum of a 4 KiB block."""
     s1 = 0

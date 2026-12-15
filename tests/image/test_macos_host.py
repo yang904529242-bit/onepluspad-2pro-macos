@@ -191,6 +191,81 @@ class MacOSHostSupportTest(unittest.TestCase):
                 status, report = native.link(ld, output, REPO, cwd, native.expand_responses(args, cwd, roots))
                 self.assertNotEqual(status, 0, report)
 
+    def test_darwin_mkapfs_scratch_consumers(self):
+        import apfs_macos
+        import apfs_vm
+        import build_volumes
+        import system_disk
+        import uuid
+
+        subprocess.run([sys.executable, '-I', apfs_macos.__file__, '--help'],
+                       stdout=subprocess.DEVNULL, check=True)
+        with tempfile.TemporaryDirectory() as folder, apfs_macos.mkapfs() as binary:
+            commit = apfs_vm.Tools(folder).lock['apfsprogs']['commit']
+            self.assertEqual(subprocess.check_output([binary, '-v'], text=True).strip(), 'mkapfs ' + commit[:8])
+            tools = system_disk.volume_tools(binary)
+
+            # Exercise the actual consumers without their Linux-only namespace prefix.
+            def native(command, **options):
+                self.assertEqual(command[:3], ['unshare', '-r', str(binary)])
+                return subprocess.run(command[2:], **options)
+
+            tools.subprocess = mock.Mock(run=native, DEVNULL=subprocess.DEVNULL)
+            ids = build_volumes.UUID
+            for sensitive in (True, False):
+                objects = tools.empty_volume('Data', sensitive, ids['Data'])
+                self.assertEqual(set(objects), {'apsb', 'omap', 'omap-tree', 'extentref', 'snap-meta', 'fs-tree'})
+                sb = objects['apsb']
+                self.assertEqual(sb[tools.APSB_UUID:tools.APSB_UUID + 16], uuid.UUID(ids['Data']).bytes)
+                self.assertEqual(sb[tools.APSB_NAME:tools.APSB_NAME + 5], b'Data\0')
+                self.assertEqual(tools.u64(sb, tools.APSB_INCOMPAT) & 1, not sensitive)
+                # APFS Reference: btree_node_phys_t, kvloc_t and j_inode_val_t.owner/group.
+                tree = objects['fs-tree']
+                count, toc, size = struct.unpack_from('<IHH', tree, 36)
+                owners = []
+                for i in range(count):
+                    key, _, value, _ = struct.unpack_from('<4H', tree, 56 + toc + 8 * i)
+                    if tools.u64(tree, 56 + toc + size + key) == (3 << 60) | 2:
+                        owners.append(struct.unpack_from('<II', tree, len(tree) - 40 - value + 72))
+                self.assertEqual(owners, [(0, 0)])
+            path = Path(folder) / 'isc.img'
+            with path.open('xb') as stream:
+                stream.truncate(system_disk.ISC_BYTES)
+            subprocess.run([binary, '-L', 'xART', '-u', ids['xART'], path], check=True)
+            image = tools.Image(path)
+            self.addCleanup(image.handle.close)
+            self.addCleanup(image.map.close)
+            container = tools.Container(image)
+            self.assertEqual(tools.u64(container.sb, 40) * tools.PAGE, system_disk.ISC_BYTES)
+            self.assertEqual(container.free_slots(), 1)
+            (_, _, _, sb), = container.volumes()
+            self.assertEqual(sb[tools.APSB_UUID:tools.APSB_UUID + 16], uuid.UUID(ids['xART']).bytes)
+        self.assertFalse(binary.exists())
+
+    def test_darwin_mkapfs_rejects_non_scratch_targets(self):
+        import apfs_macos
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(RuntimeError, 'abort'):
+            with apfs_macos.mkapfs() as binary:
+                image = Path(folder) / 'scratch'
+                image.write_bytes(b'preserve' * (1 << 17))
+                before = image.read_bytes()
+                link = image.with_suffix('.link')
+                link.symlink_to(image)
+                fifo = image.with_suffix('.fifo')
+                os.mkfifo(fifo)
+                tiny = image.with_suffix('.tiny')
+                tiny.write_bytes(b'small')
+                for args in ([link], [fifo], [tiny], [folder], ['-F', image, image], ['-B', '0', image], [image, '0']):
+                    with self.subTest(args=args):
+                        result = subprocess.run([binary, *args], capture_output=True)
+                        self.assertGreater(result.returncode, 0)
+                os.link(image, image.with_suffix('.alias'))
+                self.assertGreater(subprocess.run([binary, image], capture_output=True).returncode, 0)
+                self.assertEqual(image.read_bytes(), before)
+                self.assertEqual(tiny.read_bytes(), b'small')
+                raise RuntimeError('abort')
+        self.assertFalse(binary.exists())
+
     def test_apfs_format_check_and_scan(self):
         import apfs_macos
         import trust_gate
