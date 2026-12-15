@@ -104,6 +104,72 @@ class TrustGateVirtioFSTest(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == 'darwin', 'macOS host tests')
 class MacOSHostSupportTest(unittest.TestCase):
+    def test_native_stock_trees(self):
+        import apfs_macos as ap
+        import stat
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data, app, os_tree, out, preboot = [root / name for name in ('Data', 'App', 'OS', 'out', 'Preboot')]
+            for path in (data, app, os_tree, out, preboot):
+                path.mkdir()
+            dyld = os_tree / 'System/Library/dyld'
+            dyld.mkdir(parents=True)
+            for arch in ('dyld_shared_cache_arm64e', 'aot_shared_cache', 'dyld_shared_cache_x86_64h'):
+                (dyld / arch).write_bytes(b'cache')
+            (app / 'binary').write_bytes(b'app')
+            src = data / 'has space'
+            src.write_bytes(b'original')
+            src.chmod(0o750)
+            os.chflags(src, stat.UF_NODUMP)
+            subprocess.run(['xattr', '-w', 'test.apfs', 'metadata', src], check=True)
+            subprocess.run(['xattr', '-w', 'com.apple.ResourceFork', 'not payload', src], check=True)
+            (data / 'link').symlink_to('../outside')
+            args = (data, app, os_tree, out, preboot)
+            ap.stage_stock(*args)
+            ap.verify_stock(*args)
+            dst = out / src.name
+            self.assertEqual(os.readlink(out / 'link'), '../outside')
+            self.assertEqual(subprocess.check_output(['xattr', '-p', 'test.apfs', dst]).strip(), b'metadata')
+            self.assertNotIn(b'com.apple.ResourceFork', subprocess.check_output(['xattr', dst]))
+            self.assertEqual(dst.stat().st_flags & stat.UF_NODUMP, stat.UF_NODUMP)
+            caches = preboot / 'Cryptexes/OS/System/Library/dyld'
+            self.assertEqual([p.name for p in caches.iterdir()], ['dyld_shared_cache_arm64e'])
+            self.assertEqual((preboot / 'Cryptexes/App/binary').read_bytes(), b'app')
+            for change, undo in (
+                (lambda: dst.chmod(0o700), lambda: dst.chmod(0o750)),
+                (lambda: dst.write_bytes(b'tampered'), lambda: dst.write_bytes(b'original')),
+                (lambda: os.chflags(dst, 0), lambda: os.chflags(dst, stat.UF_NODUMP)),
+                (lambda: subprocess.run(['xattr', '-d', 'test.apfs', dst], check=True),
+                 lambda: subprocess.run(['xattr', '-w', 'test.apfs', 'metadata', dst], check=True)),
+            ):
+                change()
+                with self.assertRaises(RuntimeError):
+                    ap.verify_stock(*args)
+                undo()
+            ap.verify_stock(*args)
+            with self.assertRaises(ValueError):
+                ap.stage_stock(*args)
+
+    def test_stock_refuses_links_and_reports_tar_failure(self):
+        import apfs_macos as ap
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src, data, preboot = (root / n for n in ('source', 'data', 'preboot'))
+            src.mkdir()
+            data.mkdir()
+            preboot.symlink_to(data)
+            with self.assertRaises(ValueError):
+                ap.stage_stock(src, src, src, data, preboot)
+            self.assertFalse(list(data.iterdir()))
+            preboot.unlink()
+            preboot.mkdir()
+            with self.assertRaisesRegex(ValueError, 'overlapping'):
+                ap.stage_stock(root, src, src, data, preboot)
+            with mock.patch.object(ap, '_run', side_effect=subprocess.CalledProcessError(1, 'tar')), \
+                 self.assertRaises(subprocess.CalledProcessError):
+                ap.stage_stock(src, src, src, data, preboot)
+            self.assertFalse(list(preboot.iterdir()))
+
     def test_lzfse_uses_native_libcompression(self):
         import types
         injected = {}

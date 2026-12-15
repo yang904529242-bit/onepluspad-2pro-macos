@@ -10,6 +10,7 @@ only this helper via sudo, so ownership and permissions are preserved.
 import argparse
 from contextlib import contextmanager
 import errno
+import hashlib
 import os
 from pathlib import Path
 import plistlib
@@ -185,6 +186,121 @@ def check_volume(disk):
         if not cont_dev:
             raise RuntimeError(f'{disk}: missing APFS container for fsck_apfs')
         _run(['fsck_apfs', '-n', '-l', cont_dev])
+
+
+# image/patches/linux-apfs-rw-archive-flags.patch: policy bits, not storage representation.
+_STOCK_FLAGS = 0x00188081
+_STORAGE = {b'com.apple.decmpfs', b'com.apple.fs.symlink', b'com.apple.fs.firmlink', b'com.apple.ResourceFork'}
+_INTEL = ('dyld_shared_cache_x86_64', 'aot_shared_cache')  # system-cryptex.sh
+
+
+def _stock_xattrs(path, values=None):
+    """Darwin sys/xattr.h: Python's os.*xattr functions are Linux-only."""
+    import ctypes as c
+
+    libc = c.CDLL(None, use_errno=True)
+    nofollow = 1  # XATTR_NOFOLLOW
+    target = os.fsencode(path)
+
+    def call(fn, *args):
+        result = fn(target, *args)
+        if result < 0:
+            err = c.get_errno()
+            raise OSError(err, os.strerror(err), path)
+        return result
+
+    def read(fn, *args, position=()):
+        fn.restype = c.c_ssize_t
+        size = call(fn, *args, None, c.c_size_t(0), *position, nofollow)
+        buf = c.create_string_buffer(size)
+        count = call(fn, *args, buf, c.c_size_t(size), *position, nofollow)
+        if count != size:
+            raise RuntimeError(f'{path}: xattrs changed during copy')
+        return buf.raw
+
+    if values is not None:
+        for name, value in values.items():
+            call(libc.setxattr, name, value, c.c_size_t(len(value)), 0, nofollow)
+        return
+    return {name: read(libc.getxattr, name, position=(0,))
+            for name in read(libc.listxattr).split(b'\0') if name and name not in _STORAGE}
+
+
+def _stock_members(source, rel=Path('.'), *, os_cryptex):
+    info = (source / rel).lstat()
+    if stat.S_ISDIR(info.st_mode):
+        for child in (source / rel).iterdir():
+            if os_cryptex and rel == Path('System/Library/dyld') and child.name.startswith(_INTEL):
+                continue
+            yield from _stock_members(source, rel / child.name, os_cryptex=os_cryptex)
+    elif not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+        raise ValueError(f'unsupported stock member: {rel}')
+    yield rel, info
+
+
+def _stock_trees(template, app, system, data, preboot):
+    yield template, data, False
+    yield app, preboot / 'Cryptexes/App', False
+    yield system, preboot / 'Cryptexes/OS', True
+
+
+def stage_stock(template, app, system, data, preboot):
+    """Populate private, empty scratch trees before account seeding. Discard both on error."""
+    for root in (template, app, system, data, preboot):
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            raise ValueError(f'expected a directory: {root}')
+    for root in (data.resolve(), preboot.resolve()):
+        for source in (template.resolve(), app.resolve(), system.resolve()):
+            if root.is_relative_to(source) or source.is_relative_to(root):
+                raise ValueError('overlapping source and destination')
+    if data.samefile(preboot) or any(data.iterdir()) or any(preboot.iterdir()):
+        raise ValueError('expected separate empty Data and Preboot trees')
+    for source, dest, is_os in _stock_trees(template, app, system, data, preboot):
+        if dest != data:
+            dest.mkdir(parents=True)
+        members = list(_stock_members(source, os_cryptex=is_os))
+        options = ['-p', '--no-mac-metadata', '--no-xattrs', '--no-fflags']
+        with tempfile.TemporaryFile() as names:
+            for rel, _ in members:
+                names.write(os.fsencode(rel) + b'\0')
+            names.seek(0)
+            cmd = ['tar', '-C', source, *options, '--no-recursion', '-cf', '-', '--null', '-T', '-']
+            with subprocess.Popen(cmd, stdin=names, stdout=subprocess.PIPE) as archive:
+                with archive.stdout:
+                    _run(['tar', '-C', dest, *options, '-xf', '-'], stdin=archive.stdout)
+                if archive.wait():
+                    raise subprocess.CalledProcessError(archive.returncode, cmd)
+        # Children precede parents so a restored policy flag cannot prevent child creation.
+        for rel, info in members:
+            target = dest / rel
+            _stock_xattrs(target, _stock_xattrs(source / rel))
+            flags = target.lstat().st_flags
+            wanted = (flags & ~_STOCK_FLAGS) | (info.st_flags & _STOCK_FLAGS)
+            if flags != wanted:
+                os.chflags(target, wanted, follow_symlinks=False)
+
+
+def verify_stock(template, app, system, data, preboot):
+    """Compare the pre-overlay copy after read-only remount, without following image links."""
+    if not all(stat.S_ISDIR(p.lstat().st_mode) for p in (template, app, system, data, preboot, preboot / 'Cryptexes')):
+        raise RuntimeError('invalid Data or Preboot directory')
+    for source, dest, is_os in _stock_trees(template, app, system, data, preboot):
+        expected = dict(_stock_members(source, os_cryptex=is_os))
+        actual = dict(_stock_members(dest, os_cryptex=False))
+        if expected.keys() != actual.keys():
+            raise RuntimeError(f'{dest}: stock member mismatch')
+        for rel, info in expected.items():
+            left, right = source / rel, dest / rel
+            copied = actual[rel]
+            if (info.st_mode != copied.st_mode or info.st_uid != copied.st_uid or info.st_gid != copied.st_gid
+                    or (info.st_flags ^ copied.st_flags) & _STOCK_FLAGS or _stock_xattrs(left) != _stock_xattrs(right)):
+                raise RuntimeError(f'{right}: stock metadata mismatch')
+            if stat.S_ISLNK(info.st_mode) and os.readlink(left) != os.readlink(right):
+                raise RuntimeError(f'{right}: stock link mismatch')
+            if stat.S_ISREG(info.st_mode):
+                with left.open('rb') as src, right.open('rb') as dst:
+                    if hashlib.file_digest(src, 'sha256').digest() != hashlib.file_digest(dst, 'sha256').digest():
+                        raise RuntimeError(f'{right}: stock content mismatch')
 
 
 def _extract_overlay(overlay_tar, dst_root):
