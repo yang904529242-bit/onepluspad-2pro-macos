@@ -63,6 +63,23 @@ def recorded_inputs(stamp, disk):
     return record['root_inputs_sha256']
 
 
+def verify_darwin_disk(disk, inputs, identity):
+    import tomllib
+    import apfs_macos
+    import root_inputs
+
+    in_system = identity == root_inputs.identity(True)
+    need(in_system or identity == root_inputs.identity(False), 'Unexpected system input identity; rebuild the desktop volumes')
+    version = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())['desktop_collection']['build']
+    members = tomllib.loads((REPO / 'pins/apple.lock.toml').read_text())['member']
+    member, = (m for m in members if m['source'] == version and m['component'] == 'Cryptex1,SystemOS')
+    rel = Path('apple') / version / member.get('plain', member['file'])
+    cached = disk.parent / rel
+    source = (cached if cached.is_file() else inputs / rel).resolve()
+    need(source.is_file(), f'Missing pinned Cryptex1,SystemOS; supply {inputs / rel}')
+    apfs_macos.verify_final_dyld(disk, source, member.get('plain_sha256', member['sha256']), in_system=in_system)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--inputs', type=Path, help='Pinned tool download cache')
@@ -109,6 +126,12 @@ def main():
          f'its system disk must be {capacity} MiB, not {disk_bytes / MIB:g}')
     need(seed_bytes(payload_disks(args.payload)[0]) == disk_bytes,
          'BOOT.BIN does not carry the empty seed of this system disk; build BOOT.BIN with this disk')
+    if sys.platform == 'darwin' and not args.native:
+        import trust_gate
+        args.disk = args.disk.resolve()
+        stamp = trust_gate.input_stamp(args.disk.stat())
+        verify_darwin_disk(args.disk, args.inputs, recorded_inputs(args.disk.parent / STAMP, args.disk))
+        trust_gate.require_stamp(args.disk, stamp)
     os.umask(0o077)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=args.native)
@@ -132,6 +155,8 @@ def main():
         for key in ('installer_image', 'disk', 'payload', 'esp_files', 'stage0', 'uefi_esp', 'memory_map'):
             command += ['-v', f'{getattr(args, key).resolve()}:/input/{key}:ro']
             native_args += ['--' + key.replace('_', '-'), '/input/' + key]
+        if sys.platform == 'darwin':
+            trust_gate.require_stamp(disk, stamp)
         subprocess.run([*command, container, 'python3', '/project/tools/installer-pack', *native_args], check=True)
         print(out / 'install.json')
         return

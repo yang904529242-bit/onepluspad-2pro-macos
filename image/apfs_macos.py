@@ -112,14 +112,63 @@ def _mount_workspace(prefix):
         yield directory
 
 
+def system_targets(image):
+    """Resolve the three inventory labels against the main container, never the first volume."""
+    import json
+    import build_volumes
+    import system_disk
+
+    disk = Path(image)
+    info = disk.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('expected a regular system image')
+    offset, size = system_disk.geometry(info.st_size)[1]
+    layout = json.loads(disk.with_name('disk.json').read_text())['main']
+    if (layout['offset'], layout['size']) != (offset, size):
+        raise ValueError('wrong main container window')
+    roles = {v['role']: str(uuid.UUID(v['uuid'])).upper() for v in layout['volumes']}
+    # apfs-add-volumes.py: ROLES for System, Preboot, Data and VM.
+    labels = {'OS': 0x1, 'Preboot': 0x10, 'Data': 0x40, 'VM': 0x8}
+    if (set(roles) != set(labels.values()) or len(layout['volumes']) != len(roles)
+            or len(set(roles.values())) != len(roles)):
+        raise ValueError('missing or duplicate APFS role or UUID')
+    for name in ('Data', 'Preboot', 'VM'):
+        if roles[labels[name]] != build_volumes.UUID[name].upper():
+            raise ValueError(f'wrong {name} UUID')
+    return [(disk, name, offset, size, roles[labels[name]]) for name in ('OS', 'Preboot', 'Data')]
+
+
+def _selected_device(entities, raw, container, label, expected):
+    listing = plistlib.loads(subprocess.check_output(['diskutil', 'apfs', 'list', '-plist', container]))
+    info, = listing['Containers']
+    store, = info['PhysicalStores']
+    if '/dev/' + info['ContainerReference'] != container or '/dev/' + store['DeviceIdentifier'] != raw:
+        raise ValueError('APFS container does not belong to this attachment')
+    role = 'System' if label == 'OS' else label
+    volume, = [v for v in info['Volumes'] if v['Roles'] == [role]]
+    device = '/dev/' + volume['DeviceIdentifier']
+    attached = {e['dev-entry'] for e in entities if e.get('content-hint') == APFS_VOLUME_HINT}
+    if device not in attached or volume['APFSVolumeUUID'].upper() != expected:
+        raise ValueError(f'wrong device or UUID for {role}')
+    return device
+
+
 @contextmanager
-def attach_raw(image, *, readonly=True):
+def attach_raw(image, *, readonly=True, selection=None):
     """Attach a raw APFS image without auto-mounting; yield (raw_dev, container_dev, vol_dev)."""
     cmd = ['hdiutil', 'attach', '-plist', '-imagekey', 'diskimage-class=CRawDiskImage',
            '-nomount', '-noverify']
     if readonly:
         cmd.append('-readonly')
-    cmd.append(str(image))
+    if selection:
+        label, offset, length, expected = selection
+        info = Path(image).lstat()
+        sector = 512  # hdiutil attach -section uses 512-byte sectors
+        if (not readonly or not stat.S_ISREG(info.st_mode) or offset <= 0 or length <= 0
+                or offset % sector or length % sector or offset + length > info.st_size):
+            raise ValueError('expected a read-only section of a regular image')
+        cmd.extend(['-section', f'{offset // sector},{length // sector}'])
+    cmd.append(str(Path(image).absolute()))
     info = plistlib.loads(subprocess.check_output(cmd))
     entities = info.get('system-entities', [])
     raw_dev = next((e['dev-entry'] for e in entities if not e.get('content-hint')), None)
@@ -130,11 +179,14 @@ def attach_raw(image, *, readonly=True):
     with _cleanup(_run, ['hdiutil', 'detach', raw_dev]):
         cont_dev = next((e['dev-entry'] for e in entities if e.get('content-hint') == APFS_CONTAINER_HINT), None)
         vol_dev = next((e['dev-entry'] for e in entities if e.get('content-hint') == APFS_VOLUME_HINT), None)
+        if selection:
+            cont_dev, = [e['dev-entry'] for e in entities if e.get('content-hint') == APFS_CONTAINER_HINT]
+            vol_dev = _selected_device(entities, raw_dev, cont_dev, label, expected)
         yield raw_dev, cont_dev, vol_dev
 
 
 @contextmanager
-def mount_apfs_image(image, mountpoint, *, readonly=True):
+def mount_apfs_image(image, mountpoint, *, readonly=True, selection=None):
     """Attach and mount a raw APFS image at mountpoint, detaching cleanly on exit."""
     mountpoint = Path(mountpoint)
     mountpoint.mkdir()
@@ -144,7 +196,7 @@ def mount_apfs_image(image, mountpoint, *, readonly=True):
             raise RuntimeError(f'{mountpoint}: volume is still mounted')
         mountpoint.rmdir()
 
-    with _cleanup(remove_mountpoint), attach_raw(image, readonly=readonly) as (_, _, vol_dev):
+    with _cleanup(remove_mountpoint), attach_raw(image, readonly=readonly, selection=selection) as (_, _, vol_dev):
         if not vol_dev:
             raise RuntimeError(f'{image}: no APFS volume synthesized by hdiutil')
         opts = APFS['read_mount'] if readonly else APFS['write_mount']
@@ -301,6 +353,68 @@ def verify_stock(template, app, system, data, preboot):
                 with left.open('rb') as src, right.open('rb') as dst:
                     if hashlib.file_digest(src, 'sha256').digest() != hashlib.file_digest(dst, 'sha256').digest():
                         raise RuntimeError(f'{right}: stock content mismatch')
+
+
+def _directory(root, *parts):
+    for part in parts:
+        root = root / part
+        if not stat.S_ISDIR(root.lstat().st_mode):
+            raise ValueError(f'expected a directory: {root}')
+    return root
+
+
+def _dyld_files(root, *, stock=False):
+    directory = _directory(root, 'System', 'Library', 'dyld')
+    files = {}
+    for path in directory.iterdir():
+        if not path.name.startswith(('dyld_shared_cache_', 'aot_shared_cache')):
+            continue
+        if stock and path.name.startswith(_INTEL):
+            continue
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f'expected a regular file: {path}')
+        files[path.name] = path
+    if 'dyld_shared_cache_arm64e' not in files:
+        raise ValueError(f'{directory}: missing dyld_shared_cache_arm64e')
+    return files
+
+
+def verify_final_dyld(disk, source, sha256, *, in_system):
+    """Check the completed disk against the pinned OS cryptex, not an intermediate copy."""
+    import trust_gate
+
+    stamp, digest = trust_gate.stable_digest(source)
+    if digest != sha256:
+        raise ValueError(f'{source}: wrong Cryptex1,SystemOS SHA-256')
+    system, preboot, _ = system_targets(disk)
+    with _mount_workspace('erhai-dyld-') as tmp:
+        with mount_apfs_image(source, tmp / 'stock') as stock:
+            expected = {name: (path.stat().st_size, trust_gate.file_sha256(path))
+                        for name, path in _dyld_files(stock, stock=True).items()}
+        trust_gate.require_stamp(source, stamp)
+
+        def compare(root):
+            actual = _dyld_files(root)
+            if expected.keys() != actual.keys():
+                raise ValueError(f'dyld cache member mismatch: {sorted(expected.keys() ^ actual.keys())}')
+            for name, (size, digest) in expected.items():
+                path = actual[name]
+                copied = path.stat().st_size
+                if copied != size:
+                    raise ValueError(f'{name}: size {copied}, expected {size}')
+                if trust_gate.file_sha256(path) != digest:
+                    raise ValueError(f'{name}: SHA-256 mismatch')
+
+        with mount_apfs_image(disk, tmp / 'preboot', selection=preboot[1:]) as mounted:
+            cryptexes = _directory(mounted, 'Cryptexes')
+            if not in_system:
+                compare(_directory(cryptexes, 'OS'))
+                return
+            link = cryptexes / 'OS'
+            if not link.is_symlink() or os.readlink(link) != '/':
+                raise ValueError('expected Cryptexes/OS link to /')
+        with mount_apfs_image(disk, tmp / 'system', selection=system[1:]) as mounted:
+            compare(mounted)
 
 
 def _extract_overlay(overlay_tar, dst_root):

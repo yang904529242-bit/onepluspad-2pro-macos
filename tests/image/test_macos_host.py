@@ -102,6 +102,184 @@ class TrustGateVirtioFSTest(unittest.TestCase):
                 self.assertFalse(trust_gate.root_matches(inv, root))
 
 
+class FinalDyldTest(unittest.TestCase):
+    def setUp(self):
+        import apfs_macos as ap
+        import build_volumes
+        import root_inputs
+        import system_disk
+        import trust_gate
+        import tomllib
+
+        self.root = root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.main = runpy.run_path(str(REPO / 'tools/installer-pack'))['main']
+        self.enterContext(mock.patch.object(sys, 'platform', 'darwin'))
+        # Model an unprivileged Mac caller. A Linux container running as root may not have /private/tmp.
+        self.enterContext(mock.patch.object(os, 'geteuid', return_value=501))
+        self.enterContext(mock.patch.dict(self.main.__globals__, REPO=root, disk_capacity_mib=lambda *a, **k: 1))
+        self.enterContext(mock.patch.object(root_inputs, 'REPO', root))
+        self.enterContext(mock.patch.object(system_disk, 'geometry', return_value=(None, (512, 1024))))
+        self.enterContext(mock.patch.object(ap, 'mount_apfs_image', side_effect=self.mount))
+        self.addCleanup(os.umask, os.umask(0o077))
+        for name in ('image', 'boards'):
+            (root / name).symlink_to(REPO / name)
+        shutil.copytree(REPO / 'pins', root / 'pins')
+        lock = root / 'pins/apple.lock.toml'
+        version = tomllib.loads((root / 'pins/kernel-build.lock.toml').read_text())['desktop_collection']['build']
+        member, = (m for m in tomllib.loads(lock.read_text())['member']
+                   if m['source'] == version and m['component'] == 'Cryptex1,SystemOS')
+        rel = Path('apple') / version / member['plain']
+        self.cached = root / rel
+        self.source = root / 'inputs' / rel
+        self.source.parent.mkdir(parents=True)
+        self.source.write_bytes(b'raw image')
+        lock.write_text(lock.read_text().replace(member['plain_sha256'], trust_gate.file_sha256(self.source)))
+        self.disk = root / 'disk.img'
+        self.disk.write_bytes(bytes(1 << 20))
+        self.ids = dict(build_volumes.UUID, OS='00000000-0000-4000-8000-000000000001')
+        volumes = [dict(role=r, uuid=self.ids[n]) for n, r in [('Data', 64), ('OS', 1), ('VM', 8), ('Preboot', 16)]]
+        (root / 'disk.json').write_text(json.dumps(dict(main=dict(offset=512, size=1024, volumes=volumes))))
+        root_inputs.record(root, root_inputs.identity(False))
+        inventory = dict(trust_gate.root_binding(self.disk), records=[])
+        (root / 'root-inventory.json').write_text(json.dumps(inventory))
+        (root / 'EFI/UniXNU').mkdir(parents=True)
+        (root / 'EFI/UniXNU/UniXNU.efi').touch()
+        seed = struct.pack('<8sIIQQ', b'DBRDISK1', 1, 4096, self.disk.stat().st_size, 0)
+        (root / 'BOOT.BIN').write_bytes(struct.pack('<4I1024s', 0, 0, len(seed), 0, b'') + seed)
+        self.preboot = root / 'Preboot/Cryptexes/OS'
+        self.original = root / 'stock/System/Library/dyld'
+        self.original.mkdir(parents=True)
+        base = 'dyld_shared_cache_arm64e'
+        (self.original / base).write_bytes(b'base')
+        self.part = self.original / (base + '.04')
+        self.part.write_bytes(b'x' * 245760)
+        self.dest = self.preboot / 'System/Library/dyld'
+        shutil.copytree(self.original, self.dest)
+        (self.original / 'dyld_shared_cache_x86_64h').touch()
+        self.mounted = []
+
+    def mount(self, image, point, *, readonly=True, selection=None):
+        from contextlib import nullcontext
+        self.assertTrue(readonly)
+        label = selection[0] if selection else 'stock'
+        if selection:
+            self.assertEqual(image, self.disk)
+            self.assertEqual(selection, (label, 512, 1024, self.ids[label]))
+        else:
+            self.assertEqual(image, self.source)
+        self.mounted.append(label)
+        return nullcontext(self.root / label)
+
+    def pack(self, error=None):
+        out = self.root / 'out'
+        argv = ['installer-pack', '--layout', 'macos', '--version', 'test', '--inputs', self.root / 'inputs',
+                '--output', out, '--disk', self.disk, '--payload', self.root / 'BOOT.BIN', '--esp-files', self.root,
+                '--installer-image', 'installer', '--stage0', 'stage0', '--uefi-esp', 'loader', '--memory-map', 'map']
+        build = dict(container_image=lambda *_: 'builder', build_jobs=str)
+        with mock.patch.object(sys, 'argv', list(map(str, argv))), mock.patch.object(subprocess, 'run') as docker, \
+             mock.patch.object(runpy, 'run_path', return_value=build) as prepare:
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    self.main()
+                prepare.assert_not_called()
+                docker.assert_not_called()
+                self.assertFalse(out.exists())
+            else:
+                self.main()
+                docker.assert_called_once()
+                self.assertEqual(docker.call_args.args[0][:2], ['docker', 'run'])
+                self.assertIn(f'{self.disk}:/input/disk:ro', docker.call_args.args[0])
+                out.rmdir()
+
+    def test_final_cache_blocks_packing_before_docker(self):
+        target = self.dest / self.part.name
+        target.write_bytes(b'')
+        self.pack(r'arm64e\.04.*size')
+        target.write_bytes(bytes(self.part.stat().st_size))
+        self.pack(r'arm64e\.04.*SHA-256')
+        shutil.copyfile(self.part, target)
+        self.pack()
+        self.assertEqual(self.mounted, ['stock', 'Preboot'] * 3)
+
+    def test_cache_members_and_links(self):
+        target = self.dest / self.part.name
+        target.unlink()
+        self.pack('member')
+        target.symlink_to(self.part)
+        self.pack('regular file')
+        target.unlink()
+        shutil.copyfile(self.part, target)
+        extra = self.dest / 'dyld_shared_cache_x86_64h'
+        extra.touch()
+        self.pack('member')
+        extra.unlink()
+        self.dest.rename(self.root / 'elsewhere')
+        self.dest.symlink_to(self.root / 'elsewhere')
+        self.pack('directory')
+        self.part.unlink()
+        (self.original / 'dyld_shared_cache_arm64e').unlink()
+        self.pack('arm64e')
+
+    def test_pinned_cache_and_input_changes(self):
+        self.cached.parent.mkdir(parents=True)
+        self.cached.symlink_to(self.source)
+        self.pack()
+        self.source.write_bytes(b'bad image')
+        self.pack('SHA-256')
+        self.source.unlink()
+        self.pack('Cryptex1,SystemOS')
+        self.source.write_bytes(b'raw image')
+        import apfs_macos as ap
+
+        def changed(*args, **kwargs):
+            self.source.write_bytes(b'changed')
+            return self.mount(*args, **kwargs)
+
+        with mock.patch.object(ap, 'mount_apfs_image', side_effect=changed):
+            self.pack('image changed')
+
+    def test_disk_changed_while_mounted_blocks_packing(self):
+        import apfs_macos as ap
+
+        def changed(*args, **kwargs):
+            with self.disk.open('r+b') as stream:
+                stream.write(b'changed')
+            os.utime(self.disk, ns=(1, 1))
+            return self.mount(*args, **kwargs)
+
+        with mock.patch.object(ap, 'mount_apfs_image', side_effect=changed):
+            self.pack('image changed')
+
+    def test_recorded_system_layout_requires_literal_root_link(self):
+        import root_inputs
+        self.preboot.rename(self.root / 'OS')
+        self.preboot.symlink_to('/')
+        self.pack('directory')
+        root_inputs.record(self.root, root_inputs.identity(True))
+        self.pack()
+        self.assertEqual(self.mounted[-3:], ['stock', 'Preboot', 'OS'])
+        self.preboot.unlink()
+        self.preboot.symlink_to(self.root / 'OS')
+        self.pack('link')
+        root_inputs.record(self.root, '0' * 64)
+        self.pack('identity')
+
+    def test_wrong_preboot_uuid_detaches(self):
+        import apfs_macos as ap
+        entries = [{'dev-entry': '/dev/disk6'},
+                   {'dev-entry': '/dev/disk7', 'content-hint': ap.APFS_CONTAINER_HINT},
+                   {'dev-entry': '/dev/disk7s1', 'content-hint': ap.APFS_VOLUME_HINT}]
+        volume = dict(DeviceIdentifier='disk7s1', Roles=['Preboot'], APFSVolumeUUID=self.ids['Data'])
+        container = dict(ContainerReference='disk7', PhysicalStores=[dict(DeviceIdentifier='disk6')], Volumes=[volume])
+        results = [plistlib.dumps({'system-entities': entries}), plistlib.dumps(dict(Containers=[container]))]
+        with mock.patch.object(subprocess, 'check_output', side_effect=results) as attach, mock.patch.object(ap, '_run') as run:
+            with self.assertRaisesRegex(ValueError, 'UUID'):
+                with ap.attach_raw(self.disk, selection=('Preboot', 512, 1024, self.ids['Preboot'])):
+                    self.fail('wrong volume accepted')
+            self.assertIn('-readonly', attach.call_args_list[0].args[0])
+            run.assert_called_once_with(['hdiutil', 'detach', '/dev/disk6'])
+
+
 @unittest.skipUnless(sys.platform == 'darwin', 'macOS host tests')
 class MacOSHostSupportTest(unittest.TestCase):
     def test_native_stock_trees(self):
