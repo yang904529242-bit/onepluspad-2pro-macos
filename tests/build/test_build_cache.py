@@ -499,6 +499,31 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(key0, key1)
         self.assertNotEqual(key0, vol_mod['disk_cache_key'](id0, 'd' * 64, 204800, tools))
 
+    def test_disabled_jobs_invalidates_data_and_disk_but_not_root_identity(self):
+        repo = cloned_repo(self.root, ['image', 'tools'])
+        desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        volumes = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
+        tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
+        profile = self.root / 'profile.toml'
+        profile.write_text('')
+
+        def snapshot():
+            seed = runpy.run_path(str(repo / 'image/seed_settings.py'))
+            data = desktop['_recipe_volume_digests'](profile)['Data']
+            identity = root_inputs.identity(False)
+            disk = volumes['disk_cache_key'](identity, data, 102400, tools)
+            return seed['launchd_overrides'](None), data, disk, identity
+
+        with patch.object(root_inputs, 'REPO', repo):
+            plist0, data0, disk0, identity0 = snapshot()
+            jobs = repo / 'image/disabled-jobs'
+            jobs.write_text(jobs.read_text() + '\norg.example.integration.fixture\n')
+            plist1, data1, disk1, identity1 = snapshot()
+        self.assertNotEqual(plist0, plist1)
+        self.assertNotEqual(data0, data1)
+        self.assertNotEqual(disk0, disk1)
+        self.assertEqual(identity0, identity1)
+
     def test_volume_group_uuid_is_the_same_on_board_disk_and_kernel(self):
         # The System and Data volume group's UUID is written three times: the board's /chosen/boot-uuid (kern.bootuuid for
         # launchd's libignition), image/build_volumes.py UUID['Data'] (the Data volume, whose UUID the group takes) and the

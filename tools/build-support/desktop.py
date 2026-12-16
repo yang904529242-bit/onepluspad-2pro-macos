@@ -359,8 +359,9 @@ def _recipe_volume_digests(profile_path):
             board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())
             h.update(json.dumps(board['desktop'], sort_keys=True).encode() + b'\0')
             # Everything that decides the seed's contents: a change to any of them rebuilds it.
-            for script in ('image/seed_settings.py', 'image/data-template.sh', 'image/build_volumes.py'):
-                h.update((PROJECT / script).read_bytes())
+            for rel in ('image/seed_settings.py', 'image/disabled-jobs', 'image/data-template.sh',
+                        'image/build_volumes.py'):
+                h.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
         for item in sorted((f for f in cfg.get('file', []) if f['volume'] == vol), key=lambda x: x['path']):
             h.update(item['path'].encode() + b'\0' + str(item.get('mode', 0o644)).encode() + b'\0')
             if 'link' in item:
