@@ -1379,6 +1379,54 @@ class Acceptance(unittest.TestCase):
         self.assertNotEqual(main.memory_identity(memory_record(FDT_16, self.root)),
                             main.memory_identity(memory_record(FDT_12, self.root)))
 
+    def test_stock_backup_without_hard_links(self):
+        app = self.app(apply=True, layout='android-macos', table=stock_table())
+        originals = dict(app.channel.live)
+        with patch.object(os, 'link', side_effect=OSError('hard links not supported')):
+            self.run_app(app)
+        backup = app.work / 'backup'
+        record = json.loads((backup / 'backup.json').read_text())
+        self.assertEqual(record['android_source'], 'current-stock-layout')
+        for name, data in originals.items():
+            current = backup / 'current' / (name + '.img')
+            android = backup / 'android' / (name + '.img')
+            self.assertFalse(current.samefile(android))
+            self.assertEqual(current.read_bytes(), data)
+            self.assertEqual(android.read_bytes(), data)
+            self.assertEqual(record['android'][name], {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+
+    def test_stock_backup_refuses_same_size_corruption_before_writes(self):
+        app = self.app(apply=True, layout='android-macos', table=stock_table())
+        backup = app.work / 'backup'
+        copy = shutil.copyfileobj
+
+        def corrupt(src, dst):
+            copy(src, dst)
+            if Path(dst.name) == backup / 'android/boot_a.img':
+                dst.seek(0)
+                dst.write(b'X')
+
+        with patch.object(shutil, 'copyfileobj', corrupt), self.assertRaisesRegex(ValueError, 'Incomplete original boot_a backup'):
+            self.run_app(app)
+        self.assertFalse((backup / 'backup.json').exists())
+        self.assertFalse(self.writes(app))
+
+    def test_stock_backup_sync_failure_stops_before_writes(self):
+        app = self.app(apply=True, layout='android-macos', table=stock_table())
+        backup = app.work / 'backup'
+        target = backup / 'android/vendor_boot_a.img'
+        sync = os.fsync
+
+        def fail(fd):
+            if target.exists() and os.path.samefile(target, fd):
+                raise OSError('stock copy sync failed')
+            sync(fd)
+
+        with patch.object(os, 'fsync', fail), self.assertRaisesRegex(OSError, 'stock copy sync failed'):
+            self.run_app(app)
+        self.assertFalse((backup / 'backup.json').exists())
+        self.assertFalse(self.writes(app))
+
     def test_install_with_host_android_backup(self):
         app = self.app(apply=True, layout='linux-macos')
         backup = self.root / 'android-backup'

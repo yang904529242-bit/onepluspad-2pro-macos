@@ -272,7 +272,11 @@ class Installer:
             need(STAGE0_META_MAGIC not in raw_boot, 'Current boot already carries Stage 0; supply --android-backup')
             source = 'current-stock-layout'
             for name in TRIPLET:
-                os.link(current / (name + '.img'), android / (name + '.img'))
+                path = current / (name + '.img')
+                with path.open('rb') as src, (android / path.name).open('xb') as dst:
+                    shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
         elif any(p.name == 'linux_rootfs' for p in self.table.parts):
             source = 'erhai-switch-android-archive'
             self.channel.run('installer-device android-archive')
@@ -291,6 +295,8 @@ class Installer:
         for name in TRIPLET:
             path = android / (name + '.img')
             android_info[name] = {'bytes': path.stat().st_size, 'sha256': digest(path)}
+            if source == 'current-stock-layout':
+                need(android_info[name] == info[name], f'Incomplete original {name} backup; refusing writes')
         save_json(backup / 'backup.json', dict(serial=self.args.serial, disk_guid=self.table.guid,
                   table_sha256=digest(backup / 'table.txt'), gpt_sha256=digest(backup / 'gpt.bin'),
                   current=info, android=android_info, android_source=source))
