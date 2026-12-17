@@ -92,6 +92,9 @@ jobs:
       - name: Require existing KVM access as the runner user
         shell: bash
         run: |
+          python3 -c 'import os; print("Host CPUs:", os.cpu_count())'
+          echo "Runner group IDs: $(id -G)"
+          stat -Lc 'KVM node: %F, gid=%g, mode=%a' /dev/kvm || echo 'Cannot inspect KVM node'
           if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             echo "::error::KVM unavailable to runner; Project guest was not tested."
             exit 1
