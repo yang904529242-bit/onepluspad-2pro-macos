@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Fork experiment: push this branch once, then use Actions > Re-run jobs.
+name: Linux APFS (synthetic Project only)
+on:
+  push:
+    branches: [lab/linux-apfs]
+permissions:
+  contents: read
+
+jobs:
+  host:
+    if: github.repository == 'yang904529242-bit/onepluspad-2pro-macos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Image and cache regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          test "$(uname -m)" = x86_64
+          rc=0
+          for suite in tests/image/test_*.py tests/build/test_build_cache.py; do
+            echo "Testing $suite"
+            python3 -B "$suite" -v || rc=1
+          done
+          exit "$rc"
+
+  project:
+    if: github.repository == 'yang904529242-bit/onepluspad-2pro-macos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install host packages
+        shell: bash
+        run: |
+          echo "WORK=$RUNNER_TEMP/apfs-project" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential busybox-static cpio \
+            file gcc-13 libelf1t64 patch qemu-system-x86 seabios uuid-dev
+      - name: Format a blank Project and reject an equally large non-APFS file
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          test "$(uname -m)" = x86_64
+          mkdir "$WORK"
+          PYTHONPATH=image python3 -B - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+          from apfs_vm import Tools
+          from build_volumes import UUID
+          work = Path(os.environ['WORK'])
+          tools = Tools(work)
+          good, bad = work / 'blank.img', work / 'zero.img'
+          for path in (good, bad):
+              with path.open('xb') as stream:
+                  stream.truncate(64 << 20)
+          subprocess.run([tools.mkapfs(), '-L', 'Project', '-u', UUID['Project'], good], check=True)
+          checker = tools.apfsck()
+          subprocess.run([checker, good], check=True)
+          invalid = subprocess.run([checker, bad], capture_output=True, text=True)
+          if invalid.returncode != 1 or invalid.stdout.strip() != 'Not an apfs container - are you checking the right partition?':
+              raise SystemExit(f'Unexpected negative control: {invalid}')
+          print('Both apfsck controls passed.')
+          PY
+      - name: Prepare the pinned guest kernel and build its APFS module
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH=image:tools/build-support python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          from apfs_vm import Tools
+          from volumes import prepare_guest
+          work = Path(os.environ['WORK'])
+          inputs = work / 'inputs'
+          inputs.mkdir()
+          root = prepare_guest(work, inputs, Tools(work).lock['guest'])
+          os.environ['APFS_GUEST_ROOT'] = str(root)
+          tools = Tools(work)
+          print(tools.kernel(), tools.module())
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print(f'APFS_GUEST_ROOT={root}', file=env)
+          PY
+      - name: Require existing KVM access as the runner user
+        shell: bash
+        run: |
+          if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo "::error::KVM unavailable to runner; Project guest was not tested."
+            exit 1
+          fi
+      - name: Build, read back in a second guest and check packed reconstruction
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'Synthetic Project validation' > "$WORK/sample.txt"
+          cat > "$WORK/recipe.toml" <<'TOML'
+          project_mounts = ["opt/erhai"]
+          [[file]]
+          volume = "Project"
+          source = "sample.txt"
+          path = "opt/erhai/sample.txt"
+          TOML
+          python3 -B image/build_volumes.py Project "$WORK/inputs" "$WORK" --recipe "$WORK/recipe.toml"
+          PYTHONPATH=image python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          from apfs_vm import OK, sha256_file
+          from packed_ramdisk import inspect
+          work = Path(os.environ['WORK'])
+          for name in ('Project', 'Project-verify'):
+              lines = (work / f'{name}.log').read_text(errors='replace').splitlines()
+              if OK not in lines or (name == 'Project-verify' and 'opt/erhai' not in lines):
+                  raise SystemExit(f'{name}: missing guest evidence')
+          raw = work / 'project.img'
+          meta, _ = inspect(work / 'scratch-project.img')
+          if not meta['packed'] or meta['bytes'] != raw.stat().st_size or meta['sha256'] != sha256_file(raw):
+              raise SystemExit('Packed Project does not match raw image')
+          print('Synthetic Project only; not a full system disk build.', meta)
+          PY
